@@ -12,6 +12,9 @@ use url::Url;
 
 use super::ru_model::RequestUnitChargingModel;
 
+/// Gateway retry budget for requests that hit a splitting or merging partition.
+const DEFAULT_GATEWAY_SPLIT_RETRY_BUDGET: Duration = Duration::from_secs(30);
+
 /// Runtime-mutable account topology.
 ///
 /// Region membership, write mode and the current write region all change over
@@ -282,6 +285,7 @@ pub struct VirtualAccountConfig {
     replication_overrides: HashMap<(String, String), ReplicationConfig>,
     ru_model: RequestUnitChargingModel,
     throttling_enabled: bool,
+    gateway_split_retry_budget: Option<Duration>,
     /// Server-side per-partition automatic failover flag -- emitted as
     /// `enablePerPartitionFailoverBehavior` in the account JSON. Atomic and
     /// shared so test code can toggle the value after the config has been
@@ -352,6 +356,7 @@ impl VirtualAccountConfig {
             replication_overrides: HashMap::new(),
             ru_model: RequestUnitChargingModel::default(),
             throttling_enabled: false,
+            gateway_split_retry_budget: Some(DEFAULT_GATEWAY_SPLIT_RETRY_BUDGET),
             enable_per_partition_failover: Arc::new(AtomicBool::new(false)),
             disable_cross_region_hedging: Arc::new(RwLock::new(Some(false))),
         })
@@ -469,6 +474,28 @@ impl VirtualAccountConfig {
     /// Returns whether throttling is enabled.
     pub fn throttling_enabled(&self) -> bool {
         self.throttling_enabled
+    }
+
+    /// Sets how long the Gateway endpoint keeps retrying a request that hits
+    /// a partition locked by an in-progress split or merge.
+    ///
+    /// The real Gateway absorbs `410/1007` (CompletingSplit) internally: it
+    /// refreshes its partition key range cache and retries with backoff until
+    /// the topology change completes, then serves the request from the child
+    /// range. If the budget runs out it answers `503/21003`
+    /// (`Server_CompletingSplitExceededRetryLimit`); Gateway clients never see
+    /// `410/1007`. Defaults to 30 seconds, matching the service.
+    ///
+    /// `None` disables the retry and surfaces the raw `410/1007`, which is what
+    /// a Direct-mode client receives from the backend replica.
+    pub fn with_gateway_split_retry_budget(mut self, budget: Option<Duration>) -> Self {
+        self.gateway_split_retry_budget = budget;
+        self
+    }
+
+    /// Returns the Gateway split/merge retry budget, if enabled.
+    pub fn gateway_split_retry_budget(&self) -> Option<Duration> {
+        self.gateway_split_retry_budget
     }
 
     /// Sets the initial value of the server-side per-partition automatic

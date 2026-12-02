@@ -37,6 +37,9 @@ pub(crate) struct AccountConfig {
     per_partition_failover: bool,
     #[serde(default)]
     throttling: bool,
+    /// Gateway retry budget for requests hitting a splitting/merging
+    /// partition; `0` surfaces the raw 410/1007. Defaults to 30 seconds.
+    gateway_split_retry_budget_ms: Option<u64>,
     regions: Vec<RegionConfig>,
     #[serde(default)]
     replication: ReplicationSettings,
@@ -286,6 +289,11 @@ impl EmulatorConfig {
             .with_replication_config(replication)
             .with_throttling_enabled(self.account.throttling)
             .with_per_partition_failover(self.account.per_partition_failover);
+        if let Some(budget_ms) = self.account.gateway_split_retry_budget_ms {
+            account = account.with_gateway_split_retry_budget(
+                (budget_ms > 0).then(|| std::time::Duration::from_millis(budget_ms)),
+            );
+        }
 
         for replication_override in &self.account.replication_overrides {
             let override_config = replication_config(

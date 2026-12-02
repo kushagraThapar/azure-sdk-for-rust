@@ -15,6 +15,7 @@ use super::config::VirtualAccountConfig;
 use super::dispatch::{parse_request, resolve_region};
 use super::observer::RequestObserver;
 use super::operations::{database_account_not_found_response, handle_operation};
+use super::response::{error_response, headers::SUBSTATUS};
 use super::store::EmulatorStore;
 use crate::options::ConnectionPoolOptions;
 use crate::pipeline::transport::cosmos_transport_client::{
@@ -157,6 +158,16 @@ impl InMemoryEmulatorHttpClient {
         &self,
         request: &Request,
     ) -> crate::error::Result<AsyncRawResponse> {
+        self.execute_request_with_split_retry(request, true).await
+    }
+
+    /// Dispatches a request; `gateway_split_retry` selects whether a
+    /// `410/1007` from a locked partition is absorbed the way the Gateway does.
+    pub(crate) async fn execute_request_with_split_retry(
+        &self,
+        request: &Request,
+        gateway_split_retry: bool,
+    ) -> crate::error::Result<AsyncRawResponse> {
         // Notify any attached observer first so tests can assert on the
         // outgoing request shape (headers, URL, method) before the emulator
         // mutates state. The fast path when no observer is attached is a
@@ -213,17 +224,77 @@ impl InMemoryEmulatorHttpClient {
         // Extract request body
         let body_bytes: Vec<u8> = Bytes::from(request.body()).to_vec();
 
-        let response = handle_operation(
-            &self.store,
-            &region_name,
-            &parsed,
-            request.headers(),
-            &body_bytes,
-        )
-        .await;
+        let budget = self
+            .store
+            .config()
+            .gateway_split_retry_budget()
+            .filter(|_| gateway_split_retry);
+        let Some(budget) = budget else {
+            return Ok(handle_operation(
+                &self.store,
+                &region_name,
+                &parsed,
+                request.headers(),
+                &body_bytes,
+            )
+            .await);
+        };
 
-        Ok(response)
+        // The Gateway never surfaces 410/1007 (CompletingSplit): it refreshes
+        // its partition key range cache and retries until the split or merge
+        // finishes, so the request lands on the child range. Requests are
+        // re-dispatched from scratch, so routing re-runs against the new
+        // topology. No store lock is held across the sleep.
+        let start = std::time::Instant::now();
+        let mut backoff = GATEWAY_SPLIT_RETRY_INITIAL_BACKOFF;
+        loop {
+            let response = handle_operation(
+                &self.store,
+                &region_name,
+                &parsed,
+                request.headers(),
+                &body_bytes,
+            )
+            .await;
+            if !is_completing_split(&response) {
+                return Ok(response);
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= budget {
+                return Ok(completing_split_exceeded_retry_limit_response(start));
+            }
+            tokio::time::sleep(backoff.min(budget - elapsed)).await;
+            backoff = (backoff * 2).min(GATEWAY_SPLIT_RETRY_MAX_BACKOFF);
+        }
     }
+}
+
+const GATEWAY_SPLIT_RETRY_INITIAL_BACKOFF: std::time::Duration =
+    std::time::Duration::from_millis(10);
+const GATEWAY_SPLIT_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+/// `Server_CompletingSplitExceededRetryLimit`.
+const COMPLETING_SPLIT_EXCEEDED_RETRY_LIMIT_SUBSTATUS: u32 = 21003;
+
+fn is_completing_split(response: &AsyncRawResponse) -> bool {
+    response.status() == azure_core::http::StatusCode::Gone
+        && response
+            .headers()
+            .get_optional_str(&SUBSTATUS)
+            .is_some_and(|value| value == "1007")
+}
+
+fn completing_split_exceeded_retry_limit_response(start: std::time::Instant) -> AsyncRawResponse {
+    error_response(
+        azure_core::http::StatusCode::ServiceUnavailable,
+        Some(COMPLETING_SPLIT_EXCEEDED_RETRY_LIMIT_SUBSTATUS),
+        "ServiceUnavailable",
+        "The partition is completing a split or merge and the request exceeded the \
+         gateway retry limit.",
+        0.0,
+        "",
+        start,
+    )
+    .build()
 }
 
 /// An `HttpClientFactory` that always returns the same emulator `HttpClient`.

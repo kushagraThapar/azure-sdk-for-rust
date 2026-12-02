@@ -192,6 +192,7 @@ API can further modify state at runtime. (YAML support is deferred; see ADR-006.
 | `account.consistency`                     | enum                  | `strong \| boundedStaleness \| session \| consistentPrefix \| eventual` (camelCase, matching `writeMode`). |
 | `account.perPartitionFailover`            | bool                  | Initial `enablePerPartitionFailoverBehavior`; can be toggled at runtime.                           |
 | `account.throttling`                      | bool                  | Enables per-partition RU/s enforcement (429/3200).                                                 |
+| `account.gatewaySplitRetryBudgetMs`       | u64                   | Gateway retry budget while a split/merge locks a partition; then 503/21003. `0` returns 410/1007. Default 30000. |
 | `account.regions[].gatewayPort`           | u16, optional         | Standard gateway port. Missing or `0` requests an OS-assigned port.                                |
 | `account.regions[].gateway20Port`         | u16, optional         | Enables Gateway 2.0. Missing disables it; `0` requests an OS-assigned port.                        |
 | `account.regions[].regionId`              | u64, optional         | Auto-assigned by position when omitted.                                                            |

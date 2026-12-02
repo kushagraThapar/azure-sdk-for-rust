@@ -97,7 +97,11 @@ impl InMemoryEmulatorHttpClient {
                 return Ok((encode_error_response(error, activity_id).await?, audit));
             }
         };
-        let response = self.execute_request(&request).await?;
+        // The compute Gateway's split retry is modelled only on the Gateway
+        // 1.x endpoint; Gateway 2.0 keeps surfacing the replica's 410/1007.
+        let response = self
+            .execute_request_with_split_retry(&request, false)
+            .await?;
         let (response, binary_response_payload) =
             encode_response_audited(response, activity_id).await?;
         audit.binary_response_payload = binary_response_payload;

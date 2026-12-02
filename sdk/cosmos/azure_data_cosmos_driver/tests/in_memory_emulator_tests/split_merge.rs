@@ -93,16 +93,34 @@ async fn split_creates_two_children() {
     }
 }
 
-#[tokio::test]
-async fn split_locked_returns_410_1007() {
-    let ctx = setup_single_region().await;
-    let store = ctx.emulator.store();
+async fn setup_single_region_with_split_budget(budget: Option<Duration>) -> TestContext {
+    let config = VirtualAccountConfig::new(vec![VirtualRegion::new(
+        "East US",
+        Url::parse(GATEWAY_URL).unwrap(),
+    )])
+    .unwrap()
+    .with_consistency(ConsistencyLevel::Session)
+    .with_gateway_split_retry_budget(budget);
+    let emulator = Arc::new(InMemoryEmulatorHttpClient::new(config));
+    let store = emulator.store();
+    store.create_database("testdb");
+    store.create_container(
+        "testdb",
+        "testcoll",
+        serde_json::from_value(serde_json::json!({
+            "paths": ["/pk"], "kind": "Hash", "version": 2
+        }))
+        .unwrap(),
+    );
+    TestContext {
+        emulator,
+        gateway_url: GATEWAY_URL.to_string(),
+    }
+}
 
-    // Discover which partition the test PK routes to. V2 hashing distributes
-    // `""` to partition 3 (not 0), so we cannot hard-code partition 0 — we
-    // do a seed create first, parse the session token to learn the pkrange
-    // id, then split *that* partition and verify the next write to the same
-    // PK is rejected with 410/1007.
+/// Seeds a document under `pk=""` and returns the pkrange id it routed to,
+/// parsed from the session token.
+async fn seed_and_find_pkrange(ctx: &TestContext) -> u32 {
     let probe_body = serde_json::json!({"id": "probe", "pk": "", "value": 0});
     let probe_req = create_item_request(
         &ctx.gateway_url,
@@ -114,22 +132,19 @@ async fn split_locked_returns_410_1007() {
     );
     let probe_resp = ctx.emulator.execute_request(&probe_req).await.unwrap();
     assert_eq!(probe_resp.status(), StatusCode::Created);
-    let probe_token = probe_resp
+    pkrange_from_session_token(&probe_resp)
+}
+
+fn pkrange_from_session_token(response: &AsyncRawResponse) -> u32 {
+    response
         .headers()
         .get_optional_str(&SESSION_TOKEN)
-        .expect("probe create should return a session token")
-        .to_string();
-    let pkrange_id: u32 = probe_token
-        .split(':')
-        .next()
-        .and_then(|s| s.parse().ok())
-        .expect("session token must start with a numeric pkrange id");
+        .and_then(|token| token.split(':').next())
+        .and_then(|id| id.parse().ok())
+        .expect("session token must start with a numeric pkrange id")
+}
 
-    // Split that partition with 500ms lock so the subsequent write hits the
-    // locked window deterministically.
-    store.split_partition("testdb", "testcoll", pkrange_id, Duration::from_millis(500));
-
-    // Immediately try to write to the locked partition — should get 410/1007.
+async fn create_locked_item(ctx: &TestContext) -> AsyncRawResponse {
     let body = serde_json::json!({"id": "locked_item", "pk": "", "value": 1});
     let req = create_item_request(
         &ctx.gateway_url,
@@ -139,13 +154,77 @@ async fn split_locked_returns_410_1007() {
         r#"[""]"#,
         false,
     );
-    let response = ctx.emulator.execute_request(&req).await.unwrap();
+    ctx.emulator.execute_request(&req).await.unwrap()
+}
+
+#[tokio::test]
+async fn split_locked_returns_410_1007_without_gateway_retry() {
+    // With the Gateway retry disabled the emulator behaves like a backend
+    // replica (Direct mode): a request to a partition that is completing a
+    // split gets 410/1007.
+    let ctx = setup_single_region_with_split_budget(None).await;
+    let pkrange_id = seed_and_find_pkrange(&ctx).await;
+    ctx.emulator.store().split_partition(
+        "testdb",
+        "testcoll",
+        pkrange_id,
+        Duration::from_millis(500),
+    );
+
+    let response = create_locked_item(&ctx).await;
     assert_eq!(response.status(), StatusCode::Gone);
-    let substatus = response
-        .headers()
-        .get_optional_str(&SUBSTATUS)
-        .unwrap_or("0");
-    assert_eq!(substatus, "1007");
+    assert_eq!(
+        response.headers().get_optional_str(&SUBSTATUS),
+        Some("1007")
+    );
+}
+
+#[tokio::test]
+async fn gateway_request_during_split_waits_for_child_range() {
+    // The Gateway absorbs 410/1007 and retries until the split completes, so
+    // the client sees a normal response served by a child range.
+    let ctx = setup_single_region().await;
+    let pkrange_id = seed_and_find_pkrange(&ctx).await;
+    ctx.emulator.store().split_partition(
+        "testdb",
+        "testcoll",
+        pkrange_id,
+        Duration::from_millis(300),
+    );
+
+    let response = create_locked_item(&ctx).await;
+    assert_eq!(response.status(), StatusCode::Created);
+    assert_ne!(pkrange_from_session_token(&response), pkrange_id);
+
+    let read = read_item_request(&ctx.gateway_url, "testdb", "testcoll", "probe", r#"[""]"#);
+    let response = ctx.emulator.execute_request(&read).await.unwrap();
+    assert_eq!(response.status(), StatusCode::Ok);
+}
+
+#[tokio::test]
+async fn gateway_split_retry_budget_exhaustion_returns_503_21003() {
+    let ctx = setup_single_region_with_split_budget(Some(Duration::from_millis(100))).await;
+    let store = ctx.emulator.store();
+    let pkrange_id = seed_and_find_pkrange(&ctx).await;
+    let split_epk = store
+        .midpoint_split_epk("testdb", "testcoll", pkrange_id)
+        .unwrap();
+    let operation = store
+        .begin_manual_split_partition("testdb", "testcoll", pkrange_id, split_epk)
+        .unwrap();
+
+    // The manual split holds the lock until completed, so the Gateway gives
+    // up and answers Server_CompletingSplitExceededRetryLimit.
+    let response = create_locked_item(&ctx).await;
+    assert_eq!(response.status(), StatusCode::ServiceUnavailable);
+    assert_eq!(
+        response.headers().get_optional_str(&SUBSTATUS),
+        Some("21003")
+    );
+
+    operation.complete().await.unwrap();
+    let response = create_locked_item(&ctx).await;
+    assert_eq!(response.status(), StatusCode::Created);
 }
 
 #[tokio::test]
