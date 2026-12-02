@@ -2378,6 +2378,7 @@ fn handle_read_pkranges(
                 if client_etag == state.metadata.etag {
                     return ResponseBuilder::new(StatusCode::NotModified, start)
                         .with_request_charge(1.0)
+                        .with_item_count(0)
                         .with_etag(&state.metadata.etag)
                         .build();
                 }
@@ -2761,8 +2762,11 @@ fn success_change_feed_response(
         });
 
     if page.is_empty() {
+        // The service always reports an item count on feed pages; the .NET
+        // SDK parses it unconditionally, including for 304 responses.
         let mut builder = ResponseBuilder::new(StatusCode::NotModified, start)
             .with_request_charge(1.0)
+            .with_item_count(0)
             .with_session_token(&feed_headers.session_token)
             .with_etag(&checkpoint);
         if let Some(lsn) = feed_headers.lsn {
@@ -6897,7 +6901,7 @@ mod tests {
     use crate::in_memory_emulator::{
         config::{VirtualAccountConfig, VirtualRegion},
         dispatch::parse_request,
-        response::headers::ETAG,
+        response::headers::{ETAG, ITEM_COUNT},
     };
     use azure_core::http::{Method, Request};
     use url::Url;
@@ -6987,11 +6991,15 @@ mod tests {
             "if-none-match",
             first.headers().get_optional_str(&ETAG).unwrap().to_owned(),
         );
-        assert_eq!(
-            handle_operation(&store, "East", &parse_request(&feed), feed.headers(), &[],)
+        let not_modified =
+            handle_operation(&store, "East", &parse_request(&feed), feed.headers(), &[])
                 .await
-                .status(),
-            StatusCode::NotModified
+                .try_into_raw_response()
+                .await?;
+        assert_eq!(not_modified.status(), StatusCode::NotModified);
+        assert_eq!(
+            not_modified.headers().get_optional_str(&ITEM_COUNT),
+            Some("0")
         );
         for path in [
             format!("/dbs/other/colls/{}/pkranges", coll.rid),
@@ -7441,6 +7449,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(response.status(), StatusCode::NotModified);
+        assert_eq!(response.headers().get_optional_str(&ITEM_COUNT), Some("0"));
         assert_eq!(
             response.headers().get_optional_str(&ETAG),
             Some(checkpoint.as_str())
