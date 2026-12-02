@@ -1263,6 +1263,29 @@ async fn account_payload_shape_matches_the_service() {
     );
 }
 
+/// The service sends `queryEngineConfiguration` as a JSON-encoded string of
+/// query limits. SDKs such as .NET refuse to plan queries when it is empty.
+#[tokio::test]
+async fn account_query_engine_configuration_is_populated() {
+    let recorder = HostRecorder::new();
+    let emulator = build_emulator(vec![east(), west()], WriteMode::Single, recorder);
+    let request = Request::new(Url::parse(EAST_URL).unwrap(), Method::Get);
+    let (_, _, body) = collect_response(emulator.execute_request(&request).await.unwrap()).await;
+
+    let raw = body["queryEngineConfiguration"]
+        .as_str()
+        .expect("queryEngineConfiguration is a JSON-encoded string");
+    let config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(raw).expect("queryEngineConfiguration parses as a JSON object");
+    assert!(
+        !config.is_empty(),
+        "queryEngineConfiguration must not be empty"
+    );
+    assert_eq!(config["maxSqlQueryInputLength"], 262144);
+    assert_eq!(config["maxInExpressionItemsCount"], 16000);
+    assert_eq!(config["sqlAllowTop"], true);
+}
+
 /// `_rid` and `id` must name the same account on a single payload — the live
 /// service never disagrees with itself there.
 ///

@@ -234,6 +234,59 @@ async fn query_plan_returns_gateway_shaped_local_plan() {
     assert_eq!(ranges[0]["isMaxInclusive"], true);
 }
 
+/// The .NET change feed processor finds its leases with this cross-partition
+/// query, so the plan must span the full range and STARTSWITH must filter.
+#[tokio::test]
+async fn lease_prefix_query_plans_full_range_and_filters_by_prefix() {
+    let ctx = setup_single_region().await;
+    for (id, pk) in [("cfp.lease.0", "a"), ("cfp.lease.1", "b"), ("other", "c")] {
+        let body = serde_json::json!({"id": id, "pk": pk});
+        let req = create_item_request(
+            &ctx.gateway_url,
+            "testdb",
+            "testcoll",
+            &body,
+            &format!(r#"["{pk}"]"#),
+            false,
+        );
+        let response = ctx.emulator.execute_request(&req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::Created);
+    }
+    let query = serde_json::json!({
+        "query": "SELECT * FROM c WHERE STARTSWITH(c.id, @prefix)",
+        "parameters": [{"name": "@prefix", "value": "cfp.lease"}]
+    });
+
+    let mut plan_req = query_request(
+        &ctx.gateway_url,
+        "/dbs/testdb/colls/testcoll/docs",
+        query.clone(),
+    );
+    plan_req
+        .headers_mut()
+        .insert(IS_QUERY_PLAN.clone(), HeaderValue::from_static("True"));
+    let (status, _, plan) =
+        collect_response(ctx.emulator.execute_request(&plan_req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::Ok);
+    let ranges = plan["queryRanges"].as_array().unwrap();
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(ranges[0]["min"], "");
+    assert_eq!(ranges[0]["max"], "FF");
+
+    let req = query_request(&ctx.gateway_url, "/dbs/testdb/colls/testcoll/docs", query);
+    let (status, _, body) =
+        collect_response(ctx.emulator.execute_request(&req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::Ok);
+    let mut ids: Vec<&str> = body["Documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|doc| doc["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["cfp.lease.0", "cfp.lease.1"]);
+}
+
 #[tokio::test]
 async fn query_plan_returns_hpk_prefix_range_for_partial_where_clause() {
     let ctx = setup_single_region().await;

@@ -172,6 +172,21 @@ pub(crate) fn pkranges_to_json(
     })
 }
 
+/// Query engine limits the service reports on account reads, serialized as the
+/// JSON string the service sends. SDKs such as .NET reject an empty object.
+pub(crate) const QUERY_ENGINE_CONFIGURATION: &str = concat!(
+    r#"{"maxSqlQueryInputLength":262144,"maxJoinsPerSqlQuery":5,"#,
+    r#""maxLogicalAndPerSqlQuery":500,"maxLogicalOrPerSqlQuery":500,"#,
+    r#""maxUdfRefPerSqlQuery":10,"maxInExpressionItemsCount":16000,"#,
+    r#""queryMaxGroupByTableCellCount":500000,"#,
+    r#""queryMaxInMemorySortDocumentCount":500,"maxQueryRequestTimeoutFraction":0.9,"#,
+    r#""sqlAllowNonFiniteNumbers":false,"sqlAllowAggregateFunctions":true,"#,
+    r#""sqlAllowSubQuery":true,"sqlAllowScalarSubQuery":true,"allowNewKeywords":true,"#,
+    r#""sqlAllowLike":true,"sqlAllowGroupByClause":true,"maxSpatialQueryCells":12,"#,
+    r#""spatialMaxGeometryPointCount":256,"sqlDisableOptimizationFlags":0,"#,
+    r#""sqlAllowTop":true,"enableSpatialIndexing":true}"#
+);
+
 /// Returns a JSON representation of account properties synthesized from config.
 ///
 /// `request_host` is the host the account read arrived on; the real gateway
@@ -265,7 +280,7 @@ pub(crate) fn account_properties_to_json(
         },
         "systemReplicationPolicy": { "minReplicaSetSize": 3, "maxReplicasetSize": 4 },
         "readPolicy": { "primaryReadCoefficient": 1, "secondaryReadCoefficient": 1 },
-        "queryEngineConfiguration": "{}"
+        "queryEngineConfiguration": QUERY_ENGINE_CONFIGURATION
     });
 
     if let Some(disabled) = config.cross_region_hedging_disabled() {
