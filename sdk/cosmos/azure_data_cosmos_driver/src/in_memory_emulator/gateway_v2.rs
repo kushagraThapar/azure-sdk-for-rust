@@ -24,7 +24,11 @@ use crate::{
     },
 };
 
-use super::{dispatch::EFFECTIVE_PARTITION_KEY, ConsistencyLevel, InMemoryEmulatorHttpClient};
+use super::{
+    client::SplitRetry,
+    dispatch::{EFFECTIVE_PARTITION_KEY, PARTITION_KEY_RANGE_ID},
+    ConsistencyLevel, InMemoryEmulatorHttpClient,
+};
 
 /// Binary-wire observations for one hosted Gateway V2 request.
 #[doc(hidden)]
@@ -97,10 +101,22 @@ impl InMemoryEmulatorHttpClient {
                 return Ok((encode_error_response(error, activity_id).await?, audit));
             }
         };
-        // The compute Gateway's split retry is modelled only on the Gateway
-        // 1.x endpoint; Gateway 2.0 keeps surfacing the replica's 410/1007.
+        // The thin-client proxy retries 410/1007 with a partition refresh
+        // only when the request is not routed by partition key range id
+        // (`ProxyRetryPolicy::ShouldRetry410`); range-routed requests (change
+        // feed, cross-partition query) get the 410/1007 so the SDK can
+        // refresh its own routing map.
+        let split_retry = if request
+            .headers()
+            .get_optional_str(&PARTITION_KEY_RANGE_ID)
+            .is_some()
+        {
+            SplitRetry::Disabled
+        } else {
+            SplitRetry::ThinClientProxy
+        };
         let response = self
-            .execute_request_with_split_retry(&request, false)
+            .execute_request_with_split_retry(&request, split_retry)
             .await?;
         let (response, binary_response_payload) =
             encode_response_audited(response, activity_id).await?;
@@ -2205,5 +2221,127 @@ mod tests {
 
         let error = decode_request(&outer, frame, ConsistencyLevel::Session).unwrap_err();
         assert!(error.to_string().contains("does not match RNTBD target"));
+    }
+
+    fn split_test_emulator(
+        budget: Option<std::time::Duration>,
+    ) -> (InMemoryEmulatorHttpClient, Url) {
+        let thin_url = Url::parse("http://127.0.0.1:18444/").unwrap();
+        let region = VirtualRegion::new("East US", "http://127.0.0.1:18081/".parse().unwrap())
+            .with_gateway_v2_url(thin_url.clone());
+        let emulator = InMemoryEmulatorHttpClient::new(
+            VirtualAccountConfig::new(vec![region])
+                .unwrap()
+                .with_consistency(ConsistencyLevel::Session)
+                .with_gateway_split_retry_budget(budget),
+        );
+        let store = emulator.store();
+        store.create_database("db");
+        store.create_container(
+            "db",
+            "coll",
+            serde_json::from_value(serde_json::json!({
+                "paths": ["/pk"], "kind": "Hash", "version": 2
+            }))
+            .unwrap(),
+        );
+        (emulator, thin_url)
+    }
+
+    fn create_frame(id: &str) -> RntbdRequestFrame {
+        RntbdRequestFrame {
+            resource_type: ResourceType::Document,
+            operation_type: OperationType::Create,
+            activity_id: Uuid::new_v4(),
+            metadata: vec![
+                Token::database_name("db".to_owned()),
+                Token::collection_name("coll".to_owned()),
+                Token::partition_key(r#"["A"]"#.to_owned()),
+                Token::payload_present(true),
+            ],
+            body: Some(serde_json::to_vec(&serde_json::json!({ "id": id, "pk": "A" })).unwrap()),
+        }
+    }
+
+    fn pkrange_of(response: &RntbdResponse) -> u32 {
+        response
+            .session_token
+            .as_deref()
+            .and_then(|token| token.split(':').next())
+            .and_then(|id| id.parse().ok())
+            .expect("session token must start with a numeric pkrange id")
+    }
+
+    #[tokio::test]
+    async fn thin_client_absorbs_completing_split_for_partition_key_routed_requests() {
+        let (emulator, thin_url) = split_test_emulator(Some(std::time::Duration::from_secs(30)));
+        let seeded = execute_frame(&emulator, &thin_url, create_frame("seed")).await;
+        assert_eq!(seeded.status.status_code(), StatusCode::Created);
+        let parent = pkrange_of(&seeded);
+        emulator.store().split_partition(
+            "db",
+            "coll",
+            parent,
+            std::time::Duration::from_millis(300),
+        );
+
+        let response = execute_frame(&emulator, &thin_url, create_frame("during-split")).await;
+        assert_eq!(response.status.status_code(), StatusCode::Created);
+        assert_ne!(pkrange_of(&response), parent);
+    }
+
+    #[tokio::test]
+    async fn thin_client_surfaces_completing_split_for_range_routed_requests() {
+        let (emulator, thin_url) = split_test_emulator(Some(std::time::Duration::from_secs(30)));
+        let seeded = execute_frame(&emulator, &thin_url, create_frame("seed")).await;
+        let parent = pkrange_of(&seeded);
+        let store = emulator.store();
+        let split_epk = store.midpoint_split_epk("db", "coll", parent).unwrap();
+        let operation = store
+            .begin_manual_split_partition("db", "coll", parent, split_epk)
+            .unwrap();
+
+        // Requests routed by partition key range id are not retried by the
+        // proxy, so the SDK sees 410/1007 and refreshes its own routing map.
+        let read_feed = RntbdRequestFrame {
+            resource_type: ResourceType::Document,
+            operation_type: OperationType::ReadFeed,
+            activity_id: Uuid::new_v4(),
+            metadata: vec![
+                Token::database_name("db".to_owned()),
+                Token::collection_name("coll".to_owned()),
+                Token::partition_key_range_id(parent.to_string()),
+                Token::payload_present(false),
+            ],
+            body: None,
+        };
+        let response = execute_frame(&emulator, &thin_url, read_feed).await;
+        assert_eq!(response.status.status_code(), StatusCode::Gone);
+        assert_eq!(response.status.sub_status().unwrap().value(), 1007);
+
+        operation.complete().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn thin_client_split_retry_exhaustion_returns_503_13012() {
+        let (emulator, thin_url) = split_test_emulator(Some(std::time::Duration::from_millis(100)));
+        let seeded = execute_frame(&emulator, &thin_url, create_frame("seed")).await;
+        let parent = pkrange_of(&seeded);
+        let store = emulator.store();
+        let split_epk = store.midpoint_split_epk("db", "coll", parent).unwrap();
+        let operation = store
+            .begin_manual_split_partition("db", "coll", parent, split_epk)
+            .unwrap();
+
+        let response = execute_frame(&emulator, &thin_url, create_frame("exhausted")).await;
+        assert_eq!(
+            response.status.status_code(),
+            StatusCode::ServiceUnavailable
+        );
+        assert_eq!(response.status.sub_status().unwrap().value(), 13012);
+
+        operation.complete().await.unwrap();
+        let response = execute_frame(&emulator, &thin_url, create_frame("after-split")).await;
+        assert_eq!(response.status.status_code(), StatusCode::Created);
     }
 }

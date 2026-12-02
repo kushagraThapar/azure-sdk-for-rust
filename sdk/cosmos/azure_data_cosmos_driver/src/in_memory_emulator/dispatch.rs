@@ -144,7 +144,7 @@ static IS_QUERY_PLAN_REQUEST: HeaderName =
     HeaderName::from_static("x-ms-cosmos-is-query-plan-request");
 static MAX_ITEM_COUNT: HeaderName = HeaderName::from_static("x-ms-max-item-count");
 static CONTINUATION: HeaderName = HeaderName::from_static("x-ms-continuation");
-static PARTITION_KEY_RANGE_ID: HeaderName =
+pub(super) static PARTITION_KEY_RANGE_ID: HeaderName =
     HeaderName::from_static("x-ms-documentdb-partitionkeyrangeid");
 static START_EPK: HeaderName = HeaderName::from_static("x-ms-start-epk");
 static END_EPK: HeaderName = HeaderName::from_static("x-ms-end-epk");

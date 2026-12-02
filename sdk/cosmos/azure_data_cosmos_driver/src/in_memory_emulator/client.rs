@@ -158,15 +158,17 @@ impl InMemoryEmulatorHttpClient {
         &self,
         request: &Request,
     ) -> crate::error::Result<AsyncRawResponse> {
-        self.execute_request_with_split_retry(request, true).await
+        self.execute_request_with_split_retry(request, SplitRetry::ComputeGateway)
+            .await
     }
 
-    /// Dispatches a request; `gateway_split_retry` selects whether a
-    /// `410/1007` from a locked partition is absorbed the way the Gateway does.
+    /// Dispatches a request; `split_retry` selects whether, and how, a
+    /// `410/1007` from a locked partition is absorbed before reaching the
+    /// client.
     pub(crate) async fn execute_request_with_split_retry(
         &self,
         request: &Request,
-        gateway_split_retry: bool,
+        split_retry: SplitRetry,
     ) -> crate::error::Result<AsyncRawResponse> {
         // Notify any attached observer first so tests can assert on the
         // outgoing request shape (headers, URL, method) before the emulator
@@ -228,7 +230,7 @@ impl InMemoryEmulatorHttpClient {
             .store
             .config()
             .gateway_split_retry_budget()
-            .filter(|_| gateway_split_retry);
+            .filter(|_| split_retry != SplitRetry::Disabled);
         let Some(budget) = budget else {
             return Ok(handle_operation(
                 &self.store,
@@ -261,7 +263,7 @@ impl InMemoryEmulatorHttpClient {
             }
             let elapsed = start.elapsed();
             if elapsed >= budget {
-                return Ok(completing_split_exceeded_retry_limit_response(start));
+                return Ok(split_retry_exhausted_response(split_retry, start));
             }
             tokio::time::sleep(backoff.min(budget - elapsed)).await;
             backoff = (backoff * 2).min(GATEWAY_SPLIT_RETRY_MAX_BACKOFF);
@@ -269,11 +271,27 @@ impl InMemoryEmulatorHttpClient {
     }
 }
 
+/// How a gateway endpoint treats `410/1007` (CompletingSplit) from a locked
+/// partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplitRetry {
+    /// Surface the replica's `410/1007` unchanged, as a backend replica or a
+    /// thin-client proxy does for requests routed by partition key range id.
+    Disabled,
+    /// Gateway 1.x: retry, and answer `503/21003` once the budget runs out.
+    ComputeGateway,
+    /// Gateway 2.0 thin-client proxy: retry requests that are not routed by
+    /// partition key range id, and answer `503/13012` once the budget runs out.
+    ThinClientProxy,
+}
+
 const GATEWAY_SPLIT_RETRY_INITIAL_BACKOFF: std::time::Duration =
     std::time::Duration::from_millis(10);
 const GATEWAY_SPLIT_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
 /// `Server_CompletingSplitExceededRetryLimit`.
 const COMPLETING_SPLIT_EXCEEDED_RETRY_LIMIT_SUBSTATUS: u32 = 21003;
+/// `ThinProxy_Generated503`.
+const THIN_PROXY_GENERATED_503_SUBSTATUS: u32 = 13012;
 
 fn is_completing_split(response: &AsyncRawResponse) -> bool {
     response.status() == azure_core::http::StatusCode::Gone
@@ -283,10 +301,19 @@ fn is_completing_split(response: &AsyncRawResponse) -> bool {
             .is_some_and(|value| value == "1007")
 }
 
-fn completing_split_exceeded_retry_limit_response(start: std::time::Instant) -> AsyncRawResponse {
+fn split_retry_exhausted_response(
+    split_retry: SplitRetry,
+    start: std::time::Instant,
+) -> AsyncRawResponse {
+    let sub_status = match split_retry {
+        SplitRetry::ThinClientProxy => THIN_PROXY_GENERATED_503_SUBSTATUS,
+        SplitRetry::ComputeGateway | SplitRetry::Disabled => {
+            COMPLETING_SPLIT_EXCEEDED_RETRY_LIMIT_SUBSTATUS
+        }
+    };
     error_response(
         azure_core::http::StatusCode::ServiceUnavailable,
-        Some(COMPLETING_SPLIT_EXCEEDED_RETRY_LIMIT_SUBSTATUS),
+        Some(sub_status),
         "ServiceUnavailable",
         "The partition is completing a split or merge and the request exceeded the \
          gateway retry limit.",

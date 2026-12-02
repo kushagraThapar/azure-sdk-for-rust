@@ -227,6 +227,117 @@ async fn gateway_split_retry_budget_exhaustion_returns_503_21003() {
     assert_eq!(response.status(), StatusCode::Created);
 }
 
+/// Creates items until one lands on partition 0 or 1 (the pair the merge
+/// tests merge) and returns its partition key header.
+async fn find_pk_on_merge_pair(ctx: &TestContext) -> String {
+    for index in 0..256 {
+        let pk = format!("merge-{index}");
+        let pk_header = serde_json::json!([pk]).to_string();
+        let body = serde_json::json!({"id": format!("seed-{index}"), "pk": pk});
+        let response = ctx
+            .emulator
+            .execute_request(&create_item_request(
+                &ctx.gateway_url,
+                "testdb",
+                "testcoll",
+                &body,
+                &pk_header,
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::Created);
+        if pkrange_from_session_token(&response) <= 1 {
+            return pk_header;
+        }
+    }
+    panic!("expected an item routed to partition 0 or 1");
+}
+
+fn merge_pair_create(ctx: &TestContext, id: &str, pk_header: &str) -> Request {
+    let pk: Vec<String> = serde_json::from_str(pk_header).unwrap();
+    let body = serde_json::json!({"id": id, "pk": pk[0]});
+    create_item_request(
+        &ctx.gateway_url,
+        "testdb",
+        "testcoll",
+        &body,
+        pk_header,
+        false,
+    )
+}
+
+#[tokio::test]
+async fn gateway_request_during_merge_waits_for_merged_range() {
+    let ctx = setup_single_region().await;
+    let pk_header = find_pk_on_merge_pair(&ctx).await;
+    ctx.emulator
+        .store()
+        .merge_partitions("testdb", "testcoll", 0, 1, Duration::from_millis(300));
+
+    let response = ctx
+        .emulator
+        .execute_request(&merge_pair_create(&ctx, "during-merge", &pk_header))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::Created);
+    assert!(pkrange_from_session_token(&response) > 3);
+}
+
+#[tokio::test]
+async fn gateway_merge_retry_budget_exhaustion_returns_503_21003() {
+    let ctx = setup_single_region_with_split_budget(Some(Duration::from_millis(100))).await;
+    let pk_header = find_pk_on_merge_pair(&ctx).await;
+    let operation = ctx
+        .emulator
+        .store()
+        .begin_manual_merge_partitions("testdb", "testcoll", 0, 1)
+        .unwrap();
+
+    let response = ctx
+        .emulator
+        .execute_request(&merge_pair_create(&ctx, "exhausted", &pk_header))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ServiceUnavailable);
+    assert_eq!(
+        response.headers().get_optional_str(&SUBSTATUS),
+        Some("21003")
+    );
+
+    operation.complete().await.unwrap();
+    let response = ctx
+        .emulator
+        .execute_request(&merge_pair_create(&ctx, "after-merge", &pk_header))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::Created);
+    assert!(pkrange_from_session_token(&response) > 3);
+}
+
+#[tokio::test]
+async fn merge_locked_returns_410_1007_without_gateway_retry() {
+    let ctx = setup_single_region_with_split_budget(None).await;
+    let pk_header = find_pk_on_merge_pair(&ctx).await;
+    let operation = ctx
+        .emulator
+        .store()
+        .begin_manual_merge_partitions("testdb", "testcoll", 0, 1)
+        .unwrap();
+
+    let response = ctx
+        .emulator
+        .execute_request(&merge_pair_create(&ctx, "locked", &pk_header))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::Gone);
+    assert_eq!(
+        response.headers().get_optional_str(&SUBSTATUS),
+        Some("1007")
+    );
+    operation.complete().await.unwrap();
+}
+
 #[tokio::test]
 async fn replication_survives_manual_split_lock() {
     let ctx = setup_delayed_multi_region().await;
