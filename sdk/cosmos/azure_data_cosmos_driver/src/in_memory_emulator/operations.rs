@@ -53,6 +53,8 @@ use crate::query::ast::{
 static OFFER_REPLACE_PENDING: HeaderName = HeaderName::from_static("x-ms-offer-replace-pending");
 static INTENDED_COLLECTION_RID: HeaderName =
     HeaderName::from_static("x-ms-cosmos-intended-collection-rid");
+static OWNER_ID: HeaderName = HeaderName::from_static("x-ms-content-path");
+static OWNER_FULL_NAME: HeaderName = HeaderName::from_static("x-ms-alt-content-path");
 
 #[cfg(feature = "unstable_dtx")]
 static DTX_IDEMPOTENCY_TOKEN: HeaderName =
@@ -156,12 +158,17 @@ async fn finalize_response(
     store: &Arc<EmulatorStore>,
     response: AsyncRawResponse,
     activity_id: Option<&str>,
+    owner: Option<&(String, String)>,
 ) -> AsyncRawResponse {
     let raw = response
         .try_into_raw_response()
         .await
         .expect("emulator responses are always buffered; streaming responses are not produced by this emulator");
     let mut headers = raw.headers().clone();
+    if let Some((rid, full_name)) = owner {
+        headers.insert(OWNER_ID.clone(), rid.clone());
+        headers.insert(OWNER_FULL_NAME.clone(), full_name.clone());
+    }
     if let Some(activity_id) = activity_id {
         headers.insert(
             ACTIVITY_ID.clone(),
@@ -186,10 +193,34 @@ pub(crate) async fn handle_operation(
     request_body: &[u8],
 ) -> AsyncRawResponse {
     let start = Instant::now();
+    let mut resolved = parsed.clone();
+    if let Some((db_name, coll_name)) = parsed.db_id.as_deref().and_then(|db_id| {
+        store
+            .region(region_name)?
+            .resolve_resource_names(db_id, parsed.coll_id.as_deref())
+    }) {
+        resolved.db_id = Some(db_name);
+        resolved.coll_id = coll_name;
+    }
+    let parsed = &resolved;
+    let owner = parsed
+        .db_id
+        .as_deref()
+        .zip(parsed.coll_id.as_deref())
+        .and_then(|(db, coll)| {
+            let metadata = store.region(region_name)?.get_container(db, coll)?.metadata;
+            Some((metadata.rid, format!("dbs/{db}/colls/{coll}")))
+        });
     if let Some(response) =
         intended_collection_rid_mismatch(store, region_name, parsed, request_headers, start)
     {
-        return finalize_response(store, response, parsed.activity_id.as_deref()).await;
+        return finalize_response(
+            store,
+            response,
+            parsed.activity_id.as_deref(),
+            owner.as_ref(),
+        )
+        .await;
     }
 
     let response = match &parsed.operation {
@@ -848,8 +879,7 @@ pub(crate) async fn handle_operation(
                 let mut docs = partition.documents.write().unwrap();
                 let logical = docs.entry(epk.clone()).or_default();
                 let Some(current) = logical.get(&operation.id).cloned() else {
-                    let token = session_token_for(
-                        partition,
+                    let token = session_token_for(store, partition,
                         region_id,
                         incoming_session_for(&parsed, partition.id).as_ref(),
                     );
@@ -873,8 +903,7 @@ pub(crate) async fn handle_operation(
                     .as_ref()
                     .is_some_and(|etag| etag != &current.etag)
                 {
-                    let token = session_token_for(
-                        partition,
+                    let token = session_token_for(store, partition,
                         region_id,
                         incoming_session_for(&parsed, partition.id).as_ref(),
                     );
@@ -893,8 +922,7 @@ pub(crate) async fn handle_operation(
                 match patch_condition_matches(condition.as_deref(), &current.body) {
                     Ok(true) => {}
                     Ok(false) => {
-                        let token = session_token_for(
-                            partition,
+                        let token = session_token_for(store, partition,
                             region_id,
                             incoming_session_for(&parsed, partition.id).as_ref(),
                         );
@@ -965,8 +993,7 @@ pub(crate) async fn handle_operation(
                 new_doc
             };
 
-            let token = session_token_for(
-                partition,
+            let token = session_token_for(store, partition,
                 region_id,
                 incoming_session_for(&parsed, partition.id).as_ref(),
             );
@@ -1754,7 +1781,13 @@ pub(crate) async fn handle_operation(
             .without_header(RESOURCE_QUOTA.clone())
             .without_header(RESOURCE_USAGE.clone())
     }
-    finalize_response(store, response, parsed.activity_id.as_deref()).await
+    finalize_response(
+        store,
+        response,
+        parsed.activity_id.as_deref(),
+        owner.as_ref(),
+    )
+    .await
 }
 
 fn intended_collection_rid_mismatch(
@@ -3710,8 +3743,7 @@ fn collect_item_documents(
                     }
                 }
             }
-            token_parts.push(session_token_for(
-                partition,
+            token_parts.push(session_token_for(store, partition,
                 region_id,
                 incoming_session.as_ref(),
             ));
@@ -4556,6 +4588,7 @@ async fn handle_batch(
             .sum::<usize>();
         let region_id = store.config().region_id_for(region_name);
         let token = session_token_for(
+            store,
             partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
@@ -4682,18 +4715,26 @@ fn bad_partition_key_response(err: crate::error::CosmosError, start: Instant) ->
 
 /// Builds a V2 session token for a partition in the given region.
 ///
-/// `current_local_lsn` reflects the writes applied at *this* region (locally
-/// produced + replicated in) and is the value the real Cosmos DB gateway
-/// includes in the per-region segment of the token. Using `current_lsn`
-/// (which tracks the global high-water LSN) for both components produces
-/// tokens that look correct only on single-region accounts.
+/// Single-write tokens track global progress without a serving-region component.
+/// Multi-write tokens retain the serving region's local mutation counter.
 fn session_token_for(
+    store: &EmulatorStore,
     partition: &PhysicalPartition,
     region_id: u64,
     incoming: Option<&SessionToken>,
 ) -> String {
     use super::session::{LocalLsn, RegionId};
     let prior: &[(u64, u64)] = incoming.map_or(&[], |t| t.region_progress.as_slice());
+    if store.config().write_mode() == super::config::WriteMode::Single {
+        // Global progress is sufficient with one writer. Adding the serving
+        // region would change vector membership without a topology version bump.
+        return SessionToken::format_progress(
+            partition.id,
+            partition.current_version(),
+            partition.current_lsn(),
+            prior,
+        );
+    }
     SessionToken::format_v2(
         partition.id,
         partition.current_version(),
@@ -5082,7 +5123,7 @@ async fn handle_create_locked(
             if let Some(logical) = docs.get(&epk) {
                 if logical.contains_key(&doc_id) {
                     let region_id = store.config().region_id_for(region_name);
-                    let token = session_token_for(partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
+                    let token = session_token_for(store, partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
                     return Err(error_response(
                         StatusCode::Conflict,
                         None,
@@ -5116,7 +5157,7 @@ async fn handle_create_locked(
             let logical = docs.entry(epk.clone()).or_default();
             if logical.contains_key(&doc_id) {
                 let region_id = store.config().region_id_for(region_name);
-                let token = session_token_for(partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
+                let token = session_token_for(store, partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
                 return Err(error_response(
                     StatusCode::Conflict,
                     None,
@@ -5177,7 +5218,7 @@ async fn handle_create_locked(
         };
 
         let region_id = store.config().region_id_for(region_name);
-        let token = session_token_for(partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
+        let token = session_token_for(store, partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
         let headers = Some(PointResponseHeaders::from_partition(
             partition,
             store.next_transport_request_id(),
@@ -5257,6 +5298,7 @@ fn handle_read(
 
         let region_id = store.config().region_id_for(region_name);
         let token = session_token_for(
+            store,
             partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
@@ -5553,6 +5595,7 @@ async fn handle_patch_locked(
 
         let region_id = store.config().region_id_for(region_name);
         let token = session_token_for(
+            store,
             partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
@@ -5744,6 +5787,7 @@ async fn handle_patch_locked(
         };
 
         let token = session_token_for(
+            store,
             partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
@@ -5882,7 +5926,7 @@ async fn handle_replace_locked(
         }
 
         let region_id = store.config().region_id_for(region_name);
-        let token = session_token_for(partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
+        let token = session_token_for(store, partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
 
         // Cosmos rejects PK mutation on Replace: the partition key value(s)
         // extracted from the new body must match the existing document's
@@ -6092,8 +6136,7 @@ async fn handle_replace_locked(
         // before `advance_lsn` and is only correct for the error paths above
         // (which do not advance the partition), mirroring how handle_create and
         // handle_upsert compute the token post-commit.
-        let token = session_token_for(
-            partition,
+        let token = session_token_for(store, partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
         );
@@ -6341,6 +6384,7 @@ async fn handle_upsert_locked(
 
         let region_id = store.config().region_id_for(region_name);
         let token = session_token_for(
+            store,
             partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
@@ -6472,6 +6516,7 @@ async fn handle_delete_by_partition_key(
             }
         }
         let token = session_token_for(
+            store,
             partition,
             store.config().region_id_for(region_name),
             incoming_session_for(parsed, partition.id).as_ref(),
@@ -6569,7 +6614,7 @@ async fn handle_delete_locked(
         }
 
         let region_id = store.config().region_id_for(region_name);
-        let token = session_token_for(partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
+        let token = session_token_for(store, partition, region_id, incoming_session_for(parsed, partition.id).as_ref());
 
         // Look up the existing doc under a *read* lock; only escalate to
         // a write lock at commit time so throttled / precondition-failed
@@ -6709,8 +6754,7 @@ async fn handle_delete_locked(
         // before `advance_lsn` and is only correct for the error paths above
         // (which do not advance the partition), mirroring how handle_create and
         // handle_upsert compute the token post-commit.
-        let token = session_token_for(
-            partition,
+        let token = session_token_for(store, partition,
             region_id,
             incoming_session_for(parsed, partition.id).as_ref(),
         );
@@ -6857,6 +6901,174 @@ mod tests {
     };
     use azure_core::http::{Method, Request};
     use url::Url;
+
+    #[tokio::test]
+    async fn rid_parents_route_metadata_items_and_change_feed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let endpoint = Url::parse("https://east.local")?;
+        let store = EmulatorStore::new(VirtualAccountConfig::new(vec![VirtualRegion::new(
+            "East",
+            endpoint.clone(),
+        )])?);
+        store.create_database("db");
+        store.create_database("other");
+        store.create_container("db", "coll", "/pk".into());
+        let region = store.region("East").unwrap();
+        let db = region.get_database("db").unwrap();
+        let coll = region.get_container("db", "coll").unwrap().metadata;
+        for path in [
+            format!("/dbs/{}", db.rid),
+            format!("/dbs/{}/colls", db.rid),
+            format!("/dbs/{}/colls/{}", db.rid, coll.rid),
+            format!("/dbs/db/colls/{}", coll.rid),
+            format!("/dbs/{}/colls/coll/pkranges", db.rid),
+            format!("/dbs/{}/colls/{}/pkranges", db.rid, coll.rid),
+        ] {
+            let request = Request::new(endpoint.join(&path)?, Method::Get);
+            let response = handle_operation(
+                &store,
+                "East",
+                &parse_request(&request),
+                request.headers(),
+                &[],
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::Ok, "{path}");
+        }
+        let path = format!("/dbs/{}/colls/{}/docs", db.rid, coll.rid);
+        let body = serde_json::to_vec(&serde_json::json!({"id": "item", "pk": "key"}))?;
+        let mut create = Request::new(endpoint.join(&path)?, Method::Post);
+        create.insert_header("x-ms-documentdb-partitionkey", "[\"key\"]");
+        let created = handle_operation(
+            &store,
+            "East",
+            &parse_request(&create),
+            create.headers(),
+            &body,
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::Created);
+        assert_eq!(
+            created.headers().get_optional_str(&OWNER_ID),
+            Some(coll.rid.as_str())
+        );
+        assert_eq!(
+            created.headers().get_optional_str(&OWNER_FULL_NAME),
+            Some("dbs/db/colls/coll")
+        );
+        let token = created
+            .headers()
+            .get_optional_str(&super::super::response::headers::SESSION_TOKEN)
+            .unwrap()
+            .to_owned();
+        let mut read = Request::new(endpoint.join(&format!("{path}/item"))?, Method::Get);
+        read.insert_header("x-ms-documentdb-partitionkey", "[\"key\"]");
+        read.insert_header("x-ms-session-token", token.clone());
+        assert_eq!(
+            handle_operation(&store, "East", &parse_request(&read), read.headers(), &[],)
+                .await
+                .status(),
+            StatusCode::Ok
+        );
+        let mut feed = Request::new(endpoint.join(&path)?, Method::Get);
+        feed.insert_header("a-im", "Incremental Feed");
+        feed.insert_header(
+            "x-ms-documentdb-partitionkeyrangeid",
+            token.split_once(':').unwrap().0.to_owned(),
+        );
+        let first = handle_operation(&store, "East", &parse_request(&feed), feed.headers(), &[])
+            .await
+            .try_into_raw_response()
+            .await?;
+        assert_eq!(first.status(), StatusCode::Ok);
+        let documents: serde_json::Value = serde_json::from_slice(first.body())?;
+        assert_eq!(documents["Documents"][0]["id"], "item");
+        feed.insert_header(
+            "if-none-match",
+            first.headers().get_optional_str(&ETAG).unwrap().to_owned(),
+        );
+        assert_eq!(
+            handle_operation(&store, "East", &parse_request(&feed), feed.headers(), &[],)
+                .await
+                .status(),
+            StatusCode::NotModified
+        );
+        for path in [
+            format!("/dbs/other/colls/{}/pkranges", coll.rid),
+            "/dbs/missing/colls/coll/pkranges".to_owned(),
+        ] {
+            let request = Request::new(endpoint.join(&path)?, Method::Get);
+            assert_eq!(
+                handle_operation(
+                    &store,
+                    "East",
+                    &parse_request(&request),
+                    request.headers(),
+                    &[],
+                )
+                .await
+                .status(),
+                StatusCode::NotFound,
+                "{path}"
+            );
+        }
+        store.cascade_delete_container("db", "coll");
+        store.create_container("db", "coll", "/pk".into());
+        let stale = Request::new(endpoint.join(&path)?, Method::Get);
+        assert_eq!(
+            handle_operation(&store, "East", &parse_request(&stale), stale.headers(), &[],)
+                .await
+                .status(),
+            StatusCode::NotFound
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn single_write_tokens_keep_vector_membership_across_regions(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let endpoint = Url::parse("https://east.local")?;
+        let store = EmulatorStore::new(VirtualAccountConfig::new(vec![
+            VirtualRegion::new("East", endpoint.clone()).with_region_id(7),
+            VirtualRegion::new("West", Url::parse("https://west.local")?).with_region_id(9),
+        ])?);
+        store.create_database("db");
+        store.create_container("db", "coll", "/pk".into());
+        let mut create = Request::new(endpoint.join("/dbs/db/colls/coll/docs")?, Method::Post);
+        create.insert_header("x-ms-documentdb-partitionkey", "[\"key\"]");
+        let body = serde_json::to_vec(&serde_json::json!({"id": "item", "pk": "key"}))?;
+        let response = handle_operation(
+            &store,
+            "East",
+            &parse_request(&create),
+            create.headers(),
+            &body,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::Created);
+        store.drain_pending_replications().await;
+        let mut read = Request::new(endpoint.join("/dbs/db/colls/coll/docs/item")?, Method::Get);
+        read.insert_header("x-ms-documentdb-partitionkey", "[\"key\"]");
+        let mut tokens = Vec::new();
+        for region in ["East", "West"] {
+            let response =
+                handle_operation(&store, region, &parse_request(&read), read.headers(), &[]).await;
+            assert_eq!(response.status(), StatusCode::Ok);
+            tokens.push(
+                SessionToken::parse(
+                    response
+                        .headers()
+                        .get_optional_str(&super::super::response::headers::SESSION_TOKEN)
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(tokens[0], tokens[1]);
+        assert_eq!(tokens[0].global_lsn, 1);
+        assert!(tokens[0].region_progress.is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn delete_by_partition_key_validates_request_and_accepts_empty_partition(

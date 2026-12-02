@@ -179,8 +179,18 @@ impl SessionToken {
             merged.push((region_id, local_lsn));
         }
         merged.sort_by_key(|(rid, _)| *rid);
+        Self::format_progress(pkrange_id, version, global_lsn, &merged)
+    }
+
+    /// Formats global progress with an optional regional vector.
+    pub(crate) fn format_progress(
+        pkrange_id: u32,
+        version: u64,
+        global_lsn: u64,
+        progress: &[(u64, u64)],
+    ) -> String {
         let mut out = format!("{}:{}#{}", pkrange_id, version, global_lsn);
-        for (rid, lsn) in merged {
+        for (rid, lsn) in progress {
             use std::fmt::Write;
             let _ = write!(out, "#{}={}", rid, lsn);
         }

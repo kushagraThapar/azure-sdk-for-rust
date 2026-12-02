@@ -1823,6 +1823,31 @@ pub(crate) struct RegionStoreRef {
 }
 
 impl RegionStoreRef {
+    /// Resolves name- or RID-addressed parents within this region's catalog.
+    pub(crate) fn resolve_resource_names(
+        &self,
+        db_id: &str,
+        coll_id: Option<&str>,
+    ) -> Option<(String, Option<String>)> {
+        let databases = self.region.databases.read().unwrap();
+        let database = databases
+            .get(db_id)
+            .or_else(|| databases.values().find(|database| database.rid == db_id))?;
+        let db_name = database.id.clone();
+        let Some(coll_id) = coll_id else {
+            return Some((db_name, None));
+        };
+        let containers = self.region.containers.read().unwrap();
+        let container = containers
+            .get(&(db_name.clone(), coll_id.to_owned()))
+            .or_else(|| {
+                containers.iter().find_map(|((db, _), state)| {
+                    (db == &db_name && state.metadata.rid == coll_id).then_some(state)
+                })
+            })?;
+        Some((db_name, Some(container.metadata.id.clone())))
+    }
+
     /// Reads a database metadata.
     pub fn get_database(&self, db_id: &str) -> Option<DatabaseMetadata> {
         self.region.databases.read().unwrap().get(db_id).cloned()

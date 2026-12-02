@@ -487,7 +487,7 @@ async fn session_token_uses_v2_format() {
         .unwrap()
         .to_string();
 
-    // V2 format: {pkrangeId}:{version}#{globalLSN}#{regionId}={localLSN}
+    // Single-write V2 format: {pkrangeId}:{version}#{globalLSN}.
     // Should NOT contain ":-1#" (V1 format)
     assert!(
         !token.contains(":-1#"),
@@ -495,14 +495,14 @@ async fn session_token_uses_v2_format() {
         token
     );
 
-    // Should contain version#lsn#region=lsn pattern
     let parts: Vec<&str> = token.split(':').collect();
     assert_eq!(parts.len(), 2, "Token should have pkrangeId:rest format");
     let rest = parts[1];
     let hash_parts: Vec<&str> = rest.split('#').collect();
-    assert!(
-        hash_parts.len() >= 3,
-        "V2 token should have version#globalLSN#region=lsn: {}",
+    assert_eq!(
+        hash_parts.len(),
+        2,
+        "Single-write V2 tokens must not add serving-region membership: {}",
         token
     );
 }

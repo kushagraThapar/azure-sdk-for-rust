@@ -24,6 +24,12 @@ covers the host security boundary.
 ## What it hosts
 
 - **Gateway V1** (JSON REST) on every configured region — always on.
+  Database and container parents accept names or RIDs, including partition
+  metadata, document operations, and change feed requests from other SDKs.
+  Single-write session tokens track global progress without adding a
+  serving-region vector entry that changes between replicas.
+  Collection ownership response headers allow Gateway clients to capture and
+  reuse session tokens.
 - **Gateway 2.0** (RNTBD over cleartext HTTP/2) per region, when the region's
   config sets `gateway20Port`.
 - A **management REST API** for emulator-only control-plane actions with no
