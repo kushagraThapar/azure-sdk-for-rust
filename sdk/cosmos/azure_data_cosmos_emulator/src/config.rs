@@ -55,7 +55,28 @@ pub(crate) struct RegionConfig {
     pub(crate) gateway_port: u16,
     pub(crate) gateway20_port: Option<u16>,
     pub(crate) region_id: Option<u64>,
+    /// Loopback hostname advertised for this region's endpoints. Defaults to
+    /// a distinct host for the first two regions (see [`DEFAULT_REGION_HOSTS`]).
+    pub(crate) host: Option<String>,
 }
+
+/// Default hostnames advertised for regions by position.
+///
+/// Every region listens on `127.0.0.1`, but SDKs that resolve a region from
+/// an endpoint's host alone (e.g. .NET gateway diagnostics) need distinct
+/// hosts per region. Both names are treated as loopback by every SDK and
+/// reach an IPv4 loopback listener without any `/etc/hosts` or interface
+/// alias setup (`127.0.0.N` is not routable on macOS by default). Regions
+/// past the end of this list share `127.0.0.1` unless configured with `host`.
+const DEFAULT_REGION_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+
+/// Host of the global account endpoint.
+///
+/// Like a real account's `<account>.documents.azure.com`, the global endpoint
+/// resolves to the hub region yet differs from every regional host. The
+/// IPv4-mapped loopback address is reserved for it because it is loopback,
+/// reaches the IPv4 listener, and needs no host setup.
+const GLOBAL_ENDPOINT_HOST: &str = "[::ffff:7f00:1]";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -173,6 +194,23 @@ pub(crate) struct BoundHost {
     pub(crate) management: BoundEndpoint,
 }
 
+impl BoundHost {
+    /// The global account endpoint: the hub region's listener under a host
+    /// that differs from every regional endpoint.
+    pub(crate) fn global_endpoint(&self) -> Result<Url> {
+        let hub = &self
+            .gateways
+            .first()
+            .ok_or("no emulator gateway listeners were configured")?
+            .gateway
+            .url;
+        loopback_url(
+            GLOBAL_ENDPOINT_HOST,
+            hub.port().ok_or("gateway URL has no port")?,
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ListenerSlot {
     Gateway(usize),
@@ -205,6 +243,9 @@ impl EmulatorConfig {
         }
         specifications.push((ListenerSlot::Management, self.management.port));
         specifications.sort_by_key(|(_, port)| *port == 0);
+        let hosts: Vec<&str> = (0..self.account.regions.len())
+            .map(|index| self.region_host(index))
+            .collect();
 
         let region_count = self.account.regions.len();
         let mut gateways: Vec<Option<BoundEndpoint>> =
@@ -220,8 +261,12 @@ impl EmulatorConfig {
                     format!("emulator listener must bind to loopback: {local_address}").into(),
                 );
             }
+            let host = match slot {
+                ListenerSlot::Gateway(index) | ListenerSlot::Gateway20(index) => hosts[index],
+                ListenerSlot::Management => DEFAULT_REGION_HOSTS[0],
+            };
             let endpoint = BoundEndpoint {
-                url: loopback_url(local_address.port())?,
+                url: loopback_url(host, local_address.port())?,
                 listener,
             };
             match slot {
@@ -250,6 +295,18 @@ impl EmulatorConfig {
             gateways,
             management: management.ok_or("management listener was not bound")?,
         })
+    }
+
+    fn region_host(&self, index: usize) -> &str {
+        self.account.regions[index]
+            .host
+            .as_deref()
+            .unwrap_or_else(|| {
+                DEFAULT_REGION_HOSTS
+                    .get(index)
+                    .copied()
+                    .unwrap_or(DEFAULT_REGION_HOSTS[0])
+            })
     }
 
     pub(crate) fn create_emulator(
@@ -371,6 +428,9 @@ impl EmulatorConfig {
             if !region_ids.insert(region_id) {
                 return Err(format!("region ID {region_id} is configured more than once").into());
             }
+            if let Some(host) = &region.host {
+                validate_region_host(&region.name, host)?;
+            }
             if region.gateway_port != 0 && !ports.insert(region.gateway_port) {
                 return Err(
                     format!("port {} is configured more than once", region.gateway_port).into(),
@@ -423,6 +483,36 @@ fn build_container_config(container: &ContainerSettings) -> Result<ContainerConf
         container_config = container_config.with_throughput(throughput);
     }
     Ok(container_config.build()?)
+}
+
+/// Accepts hosts that reach the IPv4 loopback listener without host setup:
+/// `127.0.0.1`, `localhost`, and `*.localhost` names (RFC 6761). Note that
+/// some SDKs (e.g. .NET's `Uri.IsLoopback`) only treat the first two as
+/// loopback.
+fn validate_region_host(region: &str, host: &str) -> Result<()> {
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    let lower = host.to_ascii_lowercase();
+    let valid = lower == "127.0.0.1"
+        || lower == "localhost"
+        || lower
+            .strip_suffix(".localhost")
+            .is_some_and(|prefix| prefix.split('.').all(valid_label));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "region '{region}' host '{host}' must be 127.0.0.1, localhost, or a *.localhost name"
+        )
+        .into())
+    }
 }
 
 fn validate_resource_id(resource_type: &str, id: &str) -> Result<()> {
@@ -483,8 +573,8 @@ fn replication_config(
     .with_max_buffered_replications(max_buffered))
 }
 
-fn loopback_url(port: u16) -> Result<Url> {
-    Ok(Url::parse(&format!("http://127.0.0.1:{port}/"))?)
+fn loopback_url(host: &str, port: u16) -> Result<Url> {
+    Ok(Url::parse(&format!("http://{host}:{port}/"))?)
 }
 
 fn default_partition_count() -> u32 {
@@ -527,6 +617,164 @@ impl From<ConsistencyConfig> for ConsistencyLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn region_config(regions: serde_json::Value) -> EmulatorConfig {
+        serde_json::from_value(serde_json::json!({
+            "account": {
+                "id": "test-account",
+                "writeMode": "single",
+                "consistency": "session",
+                "regions": regions
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn regions_advertise_distinct_loopback_hosts() {
+        let config = region_config(serde_json::json!([
+            { "name": "East US", "gateway20Port": 0 },
+            { "name": "West US", "gateway20Port": 0 },
+            { "name": "North US" }
+        ]));
+        config.validate().unwrap();
+        let host = config.bind().await.unwrap();
+        let hosts: Vec<_> = host
+            .gateways
+            .iter()
+            .map(|gateway| gateway.gateway.url.host_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(hosts, ["127.0.0.1", "localhost", "127.0.0.1"]);
+        assert_eq!(
+            host.gateways[1].gateway20.as_ref().unwrap().url.host_str(),
+            Some("localhost")
+        );
+        assert_eq!(host.management.url.host_str(), Some("127.0.0.1"));
+        for gateway in &host.gateways {
+            assert!(gateway
+                .gateway
+                .listener
+                .local_addr()
+                .unwrap()
+                .ip()
+                .is_loopback());
+        }
+
+        let global = host.global_endpoint().unwrap();
+        assert_eq!(global.host_str(), Some(GLOBAL_ENDPOINT_HOST));
+        assert_eq!(global.port(), host.gateways[0].gateway.url.port());
+        assert!(host
+            .gateways
+            .iter()
+            .all(|gateway| gateway.gateway.url.host_str() != global.host_str()));
+    }
+
+    #[tokio::test]
+    async fn single_region_keeps_ipv4_loopback_host() {
+        let config = region_config(serde_json::json!([{ "name": "East US" }]));
+        let host = config.bind().await.unwrap();
+        assert_eq!(host.gateways[0].gateway.url.host_str(), Some("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn region_host_can_be_overridden() {
+        let config = region_config(serde_json::json!([
+            { "name": "East US", "host": "east.localhost" },
+            { "name": "West US", "host": "127.0.0.1" }
+        ]));
+        config.validate().unwrap();
+        let host = config.bind().await.unwrap();
+        assert_eq!(
+            host.gateways[0].gateway.url.host_str(),
+            Some("east.localhost")
+        );
+        assert_eq!(host.gateways[1].gateway.url.host_str(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_and_reserved_region_hosts() {
+        for invalid in [
+            "example.com",
+            "127.0.0.2",
+            "[::ffff:7f00:1]",
+            "::ffff:7f00:1",
+            ".localhost",
+            "-bad.localhost",
+            "a b.localhost",
+            "",
+        ] {
+            let config = region_config(serde_json::json!([{ "name": "East US", "host": invalid }]));
+            assert!(config.validate().is_err(), "{invalid} should be rejected");
+        }
+        let config = region_config(serde_json::json!([{ "name": "East US", "host": "LocalHost" }]));
+        config.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_endpoint_serves_hub_region() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let config = region_config(serde_json::json!([
+            { "name": "East US" },
+            { "name": "West US" }
+        ]));
+        let host = config.bind().await.unwrap();
+        let bindings: Vec<_> = host
+            .gateways
+            .iter()
+            .map(|gateway| gateway.binding())
+            .collect();
+        let global = host.global_endpoint().unwrap();
+        let emulator = config.create_emulator(&bindings).unwrap();
+        let mut gateways = host.gateways.into_iter();
+        let hub = gateways.next().unwrap();
+        let server = tokio::spawn(crate::data_plane::serve(
+            hub.gateway.listener,
+            bindings[0].clone(),
+            emulator,
+            Arc::new(crate::metrics::HostMetrics::default()),
+        ));
+
+        // Connect through the IPv4-mapped global host itself, as SDKs do.
+        let authority = format!("{}:{}", global.host_str().unwrap(), global.port().unwrap());
+        let mut stream = tokio::net::TcpStream::connect(authority.as_str())
+            .await
+            .unwrap();
+        let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        server.abort();
+
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let account: serde_json::Value = serde_json::from_str(body).unwrap();
+        let endpoints = |key: &str| -> Vec<String> {
+            account[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|location| {
+                    location["databaseAccountEndpoint"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            endpoints("writableLocations"),
+            [bindings[0].gateway_url.to_string()]
+        );
+        assert_eq!(
+            endpoints("readableLocations"),
+            [
+                bindings[0].gateway_url.to_string(),
+                bindings[1].gateway_url.to_string()
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn parses_and_provisions_seed_items() {

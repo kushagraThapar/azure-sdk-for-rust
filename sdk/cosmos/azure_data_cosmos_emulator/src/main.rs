@@ -47,6 +47,7 @@ async fn main() -> Result<()> {
         .map(|gateway| gateway.binding())
         .collect();
     let management_endpoint = bound_host.management.url.clone();
+    let global_endpoint = bound_host.global_endpoint()?;
     let account_endpoint = bindings
         .first()
         .ok_or("no emulator gateway listeners were configured")?
@@ -88,17 +89,24 @@ async fn main() -> Result<()> {
     }
     let account_id = config.account.id.clone();
     let management_bindings = bindings.clone();
+    let global_endpoint_for_management = global_endpoint.clone();
     listeners.spawn(async move {
         management::serve(
             bound_host.management.listener,
             emulator,
             account_id,
             management_bindings,
+            global_endpoint_for_management,
             metrics,
         )
         .await
     });
-    write_ready_record(management_endpoint, account_endpoint, &bindings)?;
+    write_ready_record(
+        management_endpoint,
+        account_endpoint,
+        global_endpoint,
+        &bindings,
+    )?;
 
     match listeners.join_next().await {
         Some(Ok(Ok(()))) => Err("an emulator listener stopped unexpectedly".into()),
@@ -114,6 +122,7 @@ struct ReadyRecord {
     event: &'static str,
     management_endpoint: String,
     account_endpoint: String,
+    global_endpoint: String,
     regions: Vec<ReadyRegion>,
 }
 
@@ -129,12 +138,14 @@ struct ReadyRegion {
 fn write_ready_record(
     management_endpoint: Url,
     account_endpoint: Url,
+    global_endpoint: Url,
     bindings: &[GatewayBinding],
 ) -> Result<()> {
     let record = ReadyRecord {
         event: "ready",
         management_endpoint: management_endpoint.into(),
         account_endpoint: account_endpoint.into(),
+        global_endpoint: global_endpoint.into(),
         regions: bindings
             .iter()
             .map(|binding| ReadyRegion {

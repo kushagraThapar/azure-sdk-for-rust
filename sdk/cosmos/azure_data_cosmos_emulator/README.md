@@ -55,6 +55,7 @@ bound:
   "event": "ready",
   "managementEndpoint": "http://127.0.0.1:49150/",
   "accountEndpoint": "http://127.0.0.1:49151/",
+  "globalEndpoint": "http://[::ffff:7f00:1]:49151/",
   "regions": [
     { "name": "East US", "gatewayEndpoint": "http://127.0.0.1:49151/" }
   ]
@@ -63,7 +64,13 @@ bound:
 
 Logs go to stderr, so automation can parse stdout without filtering. Use the
 resolved `accountEndpoint` as a normal Cosmos DB connection string endpoint,
-and the `managementEndpoint` to drive control-plane actions, e.g.:
+and the `managementEndpoint` to drive control-plane actions. `accountEndpoint`
+is the hub region's own endpoint. `globalEndpoint` reaches the same listener
+under a host that differs from every region, like a real account's global
+endpoint; use it when an SDK must tell the hub region apart from the account
+endpoint (for example, .NET gateway diagnostics). Each region advertises its
+own loopback host: the first region uses `127.0.0.1` and the second uses
+`localhost`. To drive control-plane actions, for example:
 
 ```sh
 curl -X POST "http://127.0.0.1:49150/databases/testdb/containers/testcoll/partitions/0/split"

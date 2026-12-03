@@ -28,6 +28,7 @@ use azure_data_cosmos_driver::in_memory_emulator::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use tokio::{net::TcpListener, sync::Mutex};
+use url::Url;
 
 use crate::{config::GatewayBinding, metrics::HostMetrics};
 
@@ -44,6 +45,7 @@ struct ManagementState {
     emulator: Arc<InMemoryEmulatorHttpClient>,
     account_id: Arc<str>,
     bindings: Arc<[GatewayBinding]>,
+    global_endpoint: Option<Url>,
     metrics: Arc<HostMetrics>,
     operations: Arc<OperationRegistry>,
 }
@@ -59,22 +61,35 @@ pub(crate) async fn serve(
     emulator: Arc<InMemoryEmulatorHttpClient>,
     account_id: String,
     bindings: Vec<GatewayBinding>,
+    global_endpoint: Url,
     metrics: Arc<HostMetrics>,
 ) -> io::Result<()> {
     tracing::info!(endpoint = %listener.local_addr()?, "emulator management API ready");
-    axum::serve(listener, router(emulator, account_id, bindings, metrics)).await
+    axum::serve(
+        listener,
+        router(
+            emulator,
+            account_id,
+            bindings,
+            Some(global_endpoint),
+            metrics,
+        ),
+    )
+    .await
 }
 
 fn router(
     emulator: Arc<InMemoryEmulatorHttpClient>,
     account_id: String,
     bindings: Vec<GatewayBinding>,
+    global_endpoint: Option<Url>,
     metrics: Arc<HostMetrics>,
 ) -> Router {
     let state = ManagementState {
         emulator,
         account_id: account_id.into(),
         bindings: bindings.into(),
+        global_endpoint,
         metrics,
         operations: Arc::new(OperationRegistry::default()),
     };
@@ -216,6 +231,8 @@ struct AccountResponse {
     consistency: String,
     per_partition_failover: bool,
     write_region: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    global_endpoint: Option<String>,
     regions: Vec<RegionResponse>,
 }
 
@@ -266,6 +283,10 @@ async fn account(State(state): State<ManagementState>) -> Json<AccountResponse> 
         consistency: config.consistency().as_str().to_owned(),
         per_partition_failover: config.per_partition_failover_enabled(),
         write_region: topology.write_region,
+        global_endpoint: state
+            .global_endpoint
+            .as_ref()
+            .map(|url| url.as_str().to_owned()),
         regions,
     })
 }
@@ -1264,6 +1285,7 @@ mod tests {
             emulator,
             account_id: "test-account".into(),
             bindings: Vec::<GatewayBinding>::new().into(),
+            global_endpoint: None,
             metrics: Arc::new(HostMetrics::default()),
             operations: Arc::new(OperationRegistry::default()),
         };
@@ -1498,6 +1520,7 @@ mod tests {
             emulator,
             "test-account".to_owned(),
             Vec::new(),
+            None,
             Arc::new(HostMetrics::default()),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1563,6 +1586,7 @@ mod tests {
             emulator,
             account_id: "test-account".into(),
             bindings: Vec::<GatewayBinding>::new().into(),
+            global_endpoint: None,
             metrics: Arc::new(HostMetrics::default()),
             operations: Arc::new(OperationRegistry::default()),
         };
@@ -1675,6 +1699,7 @@ mod tests {
             emulator,
             account_id: "test-account".into(),
             bindings: Vec::<GatewayBinding>::new().into(),
+            global_endpoint: None,
             metrics: Arc::new(HostMetrics::default()),
             operations: Arc::new(OperationRegistry::default()),
         };
@@ -1761,6 +1786,7 @@ mod tests {
             emulator,
             account_id: "test-account".into(),
             bindings: Vec::<GatewayBinding>::new().into(),
+            global_endpoint: None,
             metrics: Arc::new(HostMetrics::default()),
             operations: Arc::new(OperationRegistry::default()),
         };
@@ -1852,6 +1878,7 @@ mod tests {
             emulator,
             "test-account".to_owned(),
             Vec::new(),
+            None,
             Arc::new(HostMetrics::default()),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1899,6 +1926,7 @@ mod tests {
             emulator.clone(),
             "test-account".to_owned(),
             Vec::new(),
+            None,
             Arc::new(HostMetrics::default()),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1929,6 +1957,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_reports_global_endpoint() {
+        let gateway_url = Url::parse("http://127.0.0.1:18081/").unwrap();
+        let config =
+            VirtualAccountConfig::new(vec![VirtualRegion::new("East US", gateway_url.clone())])
+                .unwrap();
+        let state = ManagementState {
+            emulator: Arc::new(InMemoryEmulatorHttpClient::new(config)),
+            account_id: "test-account".into(),
+            bindings: vec![GatewayBinding {
+                region_name: "East US".to_owned(),
+                gateway_url,
+                gateway20_url: None,
+            }]
+            .into(),
+            global_endpoint: Some(Url::parse("http://[::ffff:127.0.0.1]:18081/").unwrap()),
+            metrics: Arc::new(HostMetrics::default()),
+            operations: Arc::new(OperationRegistry::default()),
+        };
+
+        let response = serde_json::to_value(account(State(state)).await.0).unwrap();
+        assert_eq!(response["globalEndpoint"], "http://[::ffff:7f00:1]:18081/");
+        assert_eq!(
+            response["regions"][0]["gatewayEndpoint"],
+            "http://127.0.0.1:18081/"
+        );
+    }
+
+    #[tokio::test]
     async fn capabilities_report_configured_protocols() {
         let gateway_url = Url::parse("http://127.0.0.1:18081/").unwrap();
         let gateway20_url = Url::parse("http://127.0.0.1:18082/").unwrap();
@@ -1946,6 +2002,7 @@ mod tests {
                 gateway20_url: Some(gateway20_url),
             }]
             .into(),
+            global_endpoint: None,
             metrics: Arc::new(HostMetrics::default()),
             operations: Arc::new(OperationRegistry::default()),
         };
@@ -1988,6 +2045,7 @@ mod tests {
             emulator: emulator.clone(),
             account_id: "test-account".into(),
             bindings: Vec::<GatewayBinding>::new().into(),
+            global_endpoint: None,
             metrics: Arc::new(HostMetrics::default()),
             operations: Arc::new(OperationRegistry::default()),
         };

@@ -196,6 +196,7 @@ API can further modify state at runtime. (YAML support is deferred; see ADR-006.
 | `account.regions[].gatewayPort`           | u16, optional         | Standard gateway port. Missing or `0` requests an OS-assigned port.                                |
 | `account.regions[].gateway20Port`         | u16, optional         | Enables Gateway 2.0. Missing disables it; `0` requests an OS-assigned port.                        |
 | `account.regions[].regionId`              | u64, optional         | Auto-assigned by position when omitted.                                                            |
+| `account.regions[].host`                  | string, optional      | Advertised loopback host: `127.0.0.1`, `localhost`, or `*.localhost`. Defaults to `127.0.0.1` for the first region, `localhost` for the second, and `127.0.0.1` after that. Listeners always bind `127.0.0.1`. |
 | `account.replication`                     | object                | Default replication delay + buffer cap.                                                            |
 | `account.replicationOverrides[]`          | array                 | Per source→target replication overrides.                                                           |
 | `management.port`                         | u16, optional         | Management API port. Missing or `0` requests an OS-assigned port.                                  |
@@ -214,15 +215,26 @@ request per item), so EPK routing, RU accounting, and replication behave identic
 client-issued writes. The host waits for all scheduled seed replication before publishing ready.
 
 After binding all listeners, the host writes one JSON `ready` record to stdout. It contains the
-resolved management endpoint, hub account endpoint, and all regional standard-gateway and
-Gateway 2.0 URLs. Logs are written to stderr. `GET /account` returns the same resolved topology.
-Automation must consume these full URLs rather than reconstructing them from the requested ports.
+resolved management endpoint, hub account endpoint, global endpoint, and all regional
+standard-gateway and Gateway 2.0 URLs. Logs are written to stderr. `GET /account` returns the same
+resolved topology. Automation must consume these full URLs rather than reconstructing them from the
+requested ports.
+
+Regions advertise distinct loopback hosts so SDKs that identify a region by host alone (for
+example, .NET `LocationCache.TryGetLocationForGatewayDiagnostics`) can distinguish them. `127.0.0.N`
+is not used because macOS doesn't route it without an `lo0` alias. `*.localhost` names aren't
+defaults because .NET `Uri.IsLoopback` rejects them and glibc may not resolve them.
+`globalEndpoint` uses the IPv4-mapped loopback host `[::ffff:7f00:1]` on the first region's
+gateway port. It always serves the first region, even after a write-region failover. The Rust
+driver accepts `http://` only for `localhost`, `127.0.0.1`, and `[::1]`, so Rust clients should use
+`accountEndpoint`.
 
 ```json
 {
   "event": "ready",
   "managementEndpoint": "http://127.0.0.1:49150/",
   "accountEndpoint": "http://127.0.0.1:49151/",
+  "globalEndpoint": "http://[::ffff:7f00:1]:49151/",
   "regions": [
     {
       "name": "East US",
