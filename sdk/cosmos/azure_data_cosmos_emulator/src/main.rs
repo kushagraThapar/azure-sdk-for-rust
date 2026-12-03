@@ -48,6 +48,8 @@ async fn main() -> Result<()> {
         .collect();
     let management_endpoint = bound_host.management.url.clone();
     let global_endpoint = bound_host.global_endpoint()?;
+    // Held until exit so IPv6 regions keep their ports on 127.0.0.1.
+    let _port_reservations = bound_host.port_reservations;
     let account_endpoint = bindings
         .first()
         .ok_or("no emulator gateway listeners were configured")?

@@ -35,6 +35,7 @@
 
 ### Other Changes
 
+- Endpoints whose host is any loopback IP literal, such as `127.0.0.2` or `[::ffff:7f00:1]`, are now treated as emulator hosts, so `http://` and Gateway 2.0 work for every region of a multi-region emulator.
 - New query and change-feed checkpoints use `c2.` and cannot be read by SDKs that only support `c1.`. Query checkpoint payloads are unchanged, and supported legacy `c1.` checkpoints remain readable. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))
 - The native QueryPlanInterop library used by the `__internal_native_query_plan` feature now comes from the public `azure_cosmos_queryplan_sys` crate on crates.io, with bundled libraries for Windows, Linux (glibc), and macOS (x64/arm64); other targets fall back to the local planner or Gateway.
 - Hierarchical-prefix change feeds can poll multiple overlapping physical ranges, increasing request cost and latency compared with a single-range feed. ([#5448](https://github.com/Azure/azure-sdk-for-rust/pull/5448))

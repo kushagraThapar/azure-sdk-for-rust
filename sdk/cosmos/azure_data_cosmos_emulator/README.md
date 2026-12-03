@@ -69,8 +69,13 @@ is the hub region's own endpoint. `globalEndpoint` reaches the same listener
 under a host that differs from every region, like a real account's global
 endpoint; use it when an SDK must tell the hub region apart from the account
 endpoint (for example, .NET gateway diagnostics). Each region advertises its
-own loopback host: the first region uses `127.0.0.1` and the second uses
-`localhost`. To drive control-plane actions, for example:
+own loopback host: `127.0.0.1`, then `localhost`, then `[::1]`, then
+`127.0.0.2` and up. Linux routes all of `127.0.0.0/8`, so every region gets a
+distinct host without setup. macOS routes only `127.0.0.1` unless you add an
+alias (`sudo ifconfig lo0 alias 127.0.0.2 up`), so without one, regions after
+the third share `127.0.0.1` and the host logs a warning. Set
+`account.regions[].host` to pick a host explicitly. To drive control-plane
+actions, for example:
 
 ```sh
 curl -X POST "http://127.0.0.1:49150/databases/testdb/containers/testcoll/partitions/0/split"

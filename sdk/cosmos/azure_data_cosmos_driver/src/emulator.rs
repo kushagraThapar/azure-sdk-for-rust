@@ -6,6 +6,8 @@
 //! This module provides utilities for detecting when an endpoint is pointing
 //! to a local Cosmos DB emulator rather than a production endpoint.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use crate::models::AccountEndpoint;
 
 /// Environment variable for custom emulator host.
@@ -24,6 +26,10 @@ const EMULATOR_LOCALHOST_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]", "
 ///    - `127.0.0.1`
 ///    - `[::1]`
 ///    - `[0:0:0:0:0:0:0:1]`
+/// 3. The endpoint's host is any other loopback IP literal: a `127.0.0.0/8`
+///    address or an IPv4-mapped one such as `[::ffff:127.0.0.1]`, which the
+///    multi-region in-memory emulator host advertises for regions past the
+///    first few and for its global endpoint.
 ///
 /// # Arguments
 ///
@@ -46,6 +52,19 @@ pub(crate) fn is_emulator_host(endpoint: &AccountEndpoint) -> bool {
     EMULATOR_LOCALHOST_HOSTS
         .iter()
         .any(|h| host.eq_ignore_ascii_case(h))
+        || is_loopback_ip_literal(host)
+}
+
+fn is_loopback_ip_literal(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+        .is_some_and(|ip| {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        })
 }
 
 /// Ensures the endpoint's URL scheme is permitted for the given host.
@@ -121,6 +140,26 @@ mod tests {
     fn ipv6_loopback_full_is_emulator() {
         let endpoint = AccountEndpoint::try_from("https://[0:0:0:0:0:0:0:1]:8081/").unwrap();
         assert!(is_emulator_host(&endpoint));
+    }
+
+    #[test]
+    fn other_loopback_ip_literals_are_emulator() {
+        for url in [
+            "http://127.0.0.2:8081/",
+            "http://[::ffff:127.0.0.1]:8081/",
+            "http://[::ffff:7f00:5]:8081/",
+        ] {
+            let endpoint = AccountEndpoint::try_from(url).unwrap();
+            assert!(is_emulator_host(&endpoint), "{url}");
+        }
+        for url in [
+            "http://10.0.0.1:8081/",
+            "http://[::ffff:a00:1]:8081/",
+            "http://[::2]:8081/",
+        ] {
+            let endpoint = AccountEndpoint::try_from(url).unwrap();
+            assert!(!is_emulator_host(&endpoint), "{url}");
+        }
     }
 
     #[test]

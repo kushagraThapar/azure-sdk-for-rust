@@ -104,7 +104,7 @@ flowchart LR
     OP -- http --> MGMT
 ```
 
-- **Port-per-region.** Each virtual region is a distinct `127.0.0.1:{port}` gateway endpoint.
+- **Port-per-region.** Each virtual region is a distinct loopback `{host}:{port}` gateway endpoint.
   The driver reads account topology, then routes to each region's `databaseAccountEndpoint`,
   which must be independently reachable. The store already resolves a request's region by
   `(scheme, host, port)`, so a single shared store serves every port.
@@ -196,7 +196,7 @@ API can further modify state at runtime. (YAML support is deferred; see ADR-006.
 | `account.regions[].gatewayPort`           | u16, optional         | Standard gateway port. Missing or `0` requests an OS-assigned port.                                |
 | `account.regions[].gateway20Port`         | u16, optional         | Enables Gateway 2.0. Missing disables it; `0` requests an OS-assigned port.                        |
 | `account.regions[].regionId`              | u64, optional         | Auto-assigned by position when omitted.                                                            |
-| `account.regions[].host`                  | string, optional      | Advertised loopback host: `127.0.0.1`, `localhost`, or `*.localhost`. Defaults to `127.0.0.1` for the first region, `localhost` for the second, and `127.0.0.1` after that. Listeners always bind `127.0.0.1`. |
+| `account.regions[].host`                  | string, optional      | Advertised loopback host: `localhost`, `*.localhost`, a `127.0.0.0/8` literal, or `[::1]`. Defaults to the next bindable host from `127.0.0.1`, `localhost`, `[::1]`, `127.0.0.2`..`127.0.0.254`. Listeners bind the host's address (`127.0.0.1` for names). |
 | `account.replication`                     | object                | Default replication delay + buffer cap.                                                            |
 | `account.replicationOverrides[]`          | array                 | Per source→target replication overrides.                                                           |
 | `management.port`                         | u16, optional         | Management API port. Missing or `0` requests an OS-assigned port.                                  |
@@ -221,13 +221,19 @@ resolved topology. Automation must consume these full URLs rather than reconstru
 requested ports.
 
 Regions advertise distinct loopback hosts so SDKs that identify a region by host alone (for
-example, .NET `LocationCache.TryGetLocationForGatewayDiagnostics`) can distinguish them. `127.0.0.N`
-is not used because macOS doesn't route it without an `lo0` alias. `*.localhost` names aren't
-defaults because .NET `Uri.IsLoopback` rejects them and glibc may not resolve them.
-`globalEndpoint` uses the IPv4-mapped loopback host `[::ffff:7f00:1]` on the first region's
-gateway port. It always serves the first region, even after a write-region failover. The Rust
-driver accepts `http://` only for `localhost`, `127.0.0.1`, and `[::1]`, so Rust clients should use
-`accountEndpoint`.
+example, .NET `LocationCache.TryGetLocationForGatewayDiagnostics`) can distinguish them. Defaults
+are tried in order and a region takes the first one this machine can bind: `127.0.0.1`,
+`localhost`, `[::1]`, then `127.0.0.2` through `127.0.0.254`. Linux routes all of `127.0.0.0/8`, so
+every region gets a distinct host. macOS routes `127.0.0.N` only after
+`sudo ifconfig lo0 alias 127.0.0.N up`, so without aliases it gives three distinct region hosts and
+later regions fall back to `127.0.0.1` with a warning. The first region never takes `[::1]`, so the
+global endpoint can map its IPv4 address. Because `localhost` may resolve to `::1` first, every
+`[::1]` listener also holds its port on `127.0.0.1`, so a `localhost` client can't reach the wrong
+region. `*.localhost` names aren't defaults because .NET `Uri.IsLoopback` rejects them and glibc
+may not resolve them. `globalEndpoint` uses the IPv4-mapped form of the first region's host
+(`[::ffff:7f00:1]` by default) on its gateway port. It always serves the first region, even after
+a write-region failover. The Rust driver treats any loopback IP literal, including IPv4-mapped
+ones, as an emulator host, so Rust clients can use every advertised endpoint over `http://`.
 
 ```json
 {
